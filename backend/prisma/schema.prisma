@@ -1,0 +1,64 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model Scraper {
+  id                String            @id @default(uuid())
+  url               String
+  name              String?
+  extraction_prompt String
+  collector_id      String
+  status            String            @default("HEALTHY") // HEALTHY, WARNING, FAILED, HEALING, HEALED
+  health_score      Int               @default(100)
+  created_at        DateTime          @default(now())
+  updated_at        DateTime          @updatedAt
+  runs              ScraperRun[]
+  schemas           ScraperSchema[]
+}
+
+model ScraperRun {
+  id               String            @id @default(uuid())
+  scraper_id       String
+  status           String            // SUCCESS, FAILED, HEALED
+  record_count     Int               @default(0)
+  data_quality     Int               @default(100)
+  duration_ms      Int               @default(0)
+  validation_errors String?          // JSON array of error strings
+  started_at       DateTime          @default(now())
+  completed_at     DateTime?
+  is_demo          Boolean           @default(false)
+  scraper          Scraper           @relation(fields: [scraper_id], references: [id])
+  results          ScraperResult[]
+  healing_attempts HealingAttempt[]
+}
+
+model ScraperResult {
+  id            String      @id @default(uuid())
+  run_id        String
+  data          String      // JSON string of the structured data
+  run           ScraperRun  @relation(fields: [run_id], references: [id], onDelete: Cascade)
+}
+
+model ScraperSchema {
+  id              String   @id @default(uuid())
+  scraper_id      String
+  expected_schema String   // JSON string describing keys and types
+  created_at      DateTime @default(now())
+  scraper         Scraper  @relation(fields: [scraper_id], references: [id], onDelete: Cascade)
+}
+
+model HealingAttempt {
+  id              String      @id @default(uuid())
+  run_id          String
+  diagnosis       String      // JSON string of AI output
+  repair_strategy String
+  status          String      // PENDING, APPLIED, SUCCESS, FAILED
+  created_at      DateTime    @default(now())
+  updated_at      DateTime    @updatedAt
+  run             ScraperRun  @relation(fields: [run_id], references: [id], onDelete: Cascade)
+}
