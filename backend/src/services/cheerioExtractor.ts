@@ -1,7 +1,7 @@
 import { load } from 'cheerio';
 import { ExtractionPlan } from './aiPlanner';
 
-export function executeExtractionPlan(html: string, plan: ExtractionPlan, sourceUrl: string): any[] {
+export function executeExtractionPlan(html: string, plan: ExtractionPlan, sourceUrl: string, method: string): any[] {
     console.log(`[cheerioExtractor] Executing plan for ${plan.record_type} on ${sourceUrl}`);
     
     const $ = load(html);
@@ -44,6 +44,11 @@ export function executeExtractionPlan(html: string, plan: ExtractionPlan, source
         
         record._provenance = {
             source_url: sourceUrl,
+            provider: "Bright Data",
+            extraction_method: method,
+            parser: "Cheerio",
+            ai_extraction: true,
+            fetched_at: new Date().toISOString(),
             field_sources: fieldSources
         };
         

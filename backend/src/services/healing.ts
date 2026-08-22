@@ -1,5 +1,5 @@
 import { PrismaClient } from '@prisma/client';
-import { fetchHTML, normalizeHTML } from './brightData';
+import { fetchWithBrightData, prepareHtmlForAI } from './brightData';
 import { analyzeSchemaDrift } from './aiDiagnosis';
 import { ExtractionPlan } from './aiPlanner';
 import { executeExtractionPlan } from './cheerioExtractor';
@@ -37,8 +37,8 @@ export async function triggerHealingProcess(scraper: any, runId: string) {
 
     // 1. Re-fetch Live HTML
     console.log(`[Healing] Fetching live HTML for ${scraper.url}`);
-    const rawHtml = await fetchHTML(scraper.url);
-    const normalized = normalizeHTML(rawHtml);
+    const { html: rawHtml, method } = await fetchWithBrightData(scraper.url);
+    const normalized = prepareHtmlForAI(rawHtml);
 
     // 2. AI Diagnosis
     console.log(`[Healing] Analyzing drift...`);
@@ -50,17 +50,17 @@ export async function triggerHealingProcess(scraper: any, runId: string) {
     );
 
     // 3. Save new Plan
+    // (Note: Removed 'version' from here to match previous schema fix)
     const newSchemaRecord = await prisma.scraperSchema.create({
         data: {
             scraper_id: scraper.id,
-            version: schemaRecord.version + 1,
             expected_schema: JSON.stringify(newPlan)
         }
     });
 
     // 4. Re-run Extraction with NEW plan
     console.log(`[Healing] Executing new extraction plan...`);
-    const results = executeExtractionPlan(rawHtml, newPlan, scraper.url);
+    const results = executeExtractionPlan(rawHtml, newPlan, scraper.url, method);
 
     // 5. Validation
     const validationSchema: any = {};

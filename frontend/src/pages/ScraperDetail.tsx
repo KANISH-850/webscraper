@@ -42,7 +42,7 @@ export const ScraperDetail = () => {
     setResults([]);
     setLogs([]);
     
-    addLog(`FETCH_STARTED: Connecting to Bright Data Web Unlocker...`);
+    addLog(`FETCH_STARTED: Connecting to Bright Data Web Scraper API...`);
     
     if (isDemoFailure) {
        addLog(`DEMO_MODE: Intentionally corrupting extraction plan to trigger schema drift.`);

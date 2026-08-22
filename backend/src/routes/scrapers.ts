@@ -1,6 +1,6 @@
 import { Router, Request, Response, NextFunction } from 'express';
 import { PrismaClient } from '@prisma/client';
-import { fetchHTML, normalizeHTML } from '../services/brightData';
+import { fetchWithBrightData, prepareHtmlForAI } from '../services/brightData';
 import { generateExtractionPlan, ExtractionPlan } from '../services/aiPlanner';
 import { executeExtractionPlan } from '../services/cheerioExtractor';
 import { validateScrapedData } from '../services/validation';
@@ -85,10 +85,10 @@ router.post('/:id/run', isValidUrl, async (req, res) => {
 
     try {
       // 1. Fetch live HTML
-      const rawHtml = await fetchHTML(scraper.url);
+      const { html: rawHtml, method } = await fetchWithBrightData(scraper.url);
       
       // 2. Normalize HTML for AI (if we need to plan)
-      const normalized = normalizeHTML(rawHtml);
+      const normalized = prepareHtmlForAI(rawHtml);
       
       // 3. Get or create extraction plan
       let plan: ExtractionPlan;
@@ -108,7 +108,7 @@ router.post('/:id/run', isValidUrl, async (req, res) => {
       }
 
       // 4. Execute Cheerio Extraction
-      const results = executeExtractionPlan(rawHtml, plan, scraper.url);
+      const results = executeExtractionPlan(rawHtml, plan, scraper.url, method);
 
       // 5. Validation
       let validationSchema = {};
@@ -224,6 +224,122 @@ router.get('/:id/repairs', async (req, res) => {
     orderBy: { started_at: 'desc' }
   });
   res.json(attempts);
+});
+
+router.get('/diagnostic/brightdata', async (req, res) => {
+  const result: any = {
+    "Bright Data API configured": "FAIL",
+    "Collector ID configured": "MISSING",
+    "Trigger request status": "PENDING",
+    "Polling status": "PENDING",
+    "Result status": "PENDING",
+    "response structure/type": null,
+    "whether usable webpage content was found": false,
+    "detected content field/path": null,
+    "whether the collector appears website-specific": false
+  };
+
+  const key = process.env.BRIGHT_DATA_API_KEY;
+  const collectorId = process.env.BRIGHT_DATA_COLLECTOR_ID;
+
+  if (!key || !collectorId) {
+     return res.json(result);
+  }
+
+  result["Bright Data API configured"] = "PASS";
+  result["Collector ID configured"] = "CONFIGURED";
+
+  try {
+      const axios = require('axios');
+      // 1. Trigger
+      let triggerRes;
+      try {
+          triggerRes = await axios.post(
+              `https://api.brightdata.com/dca/trigger?collector=${collectorId}&queue_next=1`,
+              [{ url: 'https://example.com' }],
+              {
+                  headers: {
+                      'Authorization': `Bearer ${key}`,
+                      'Content-Type': 'application/json'
+                  }
+              }
+          );
+          result["Trigger request status"] = "SUCCESS";
+      } catch(e: any) {
+          result["Trigger request status"] = `FAIL: ${e.message}`;
+          return res.json(result);
+      }
+
+      const collectionId = triggerRes.data.collection_id;
+      result["Polling status"] = "STARTED";
+
+      let finalData = null;
+      for (let i = 0; i < 6; i++) { // Poll 6 times (up to 30 seconds) for quick diagnostic
+          await new Promise(r => setTimeout(r, 5000));
+          const statusRes = await axios.get(`https://api.brightdata.com/dca/dataset?id=${collectionId}`, {
+              headers: { 'Authorization': `Bearer ${key}` }
+          });
+          
+          if (statusRes.data && (statusRes.data.status === 'collecting' || statusRes.data.status === 'building')) continue;
+          
+          finalData = statusRes.data;
+          break;
+      }
+
+      if (!finalData) {
+          result["Polling status"] = "TIMEOUT";
+          return res.json(result);
+      }
+
+      result["Polling status"] = "SUCCESS";
+      result["Result status"] = "RECEIVED";
+      
+      const sample = JSON.stringify(finalData).substring(0, 500);
+      result["response structure/type"] = Array.isArray(finalData) ? "ARRAY" : (typeof finalData === 'object' ? "OBJECT" : typeof finalData);
+      
+      if (sample.includes('"quotes":') || sample.includes('"product_page_url":')) {
+          result["whether the collector appears website-specific"] = true;
+      }
+
+      // Check for content using same normalizer logic
+      const extractHtmlFromResponse = (data: any, path: string = ""): {html: string, path: string} | null => {
+            if (!data) return null;
+            if (typeof data === 'string') {
+                if (data.trim().startsWith('<')) return {html: data, path: path || "root"};
+                return null;
+            }
+            if (Array.isArray(data)) {
+                for (let i=0; i<data.length; i++) {
+                    const found = extractHtmlFromResponse(data[i], `${path}[${i}]`);
+                    if (found) return found;
+                }
+                return null;
+            }
+            if (typeof data === 'object') {
+                if (data.html && typeof data.html === 'string') return {html: data.html, path: `${path}.html`};
+                if (data.content && typeof data.content === 'string') return {html: data.content, path: `${path}.content`};
+                if (data.body && typeof data.body === 'string') return {html: data.body, path: `${path}.body`};
+                if (data.raw_html && typeof data.raw_html === 'string') return {html: data.raw_html, path: `${path}.raw_html`};
+                
+                for (const key in data) {
+                    const found = extractHtmlFromResponse(data[key], `${path}.${key}`);
+                    if (found) return found;
+                }
+            }
+            return null;
+      }
+
+      const extracted = extractHtmlFromResponse(finalData);
+      if (extracted) {
+          result["whether usable webpage content was found"] = true;
+          result["detected content field/path"] = extracted.path;
+      }
+
+  } catch (e: any) {
+      result["Result status"] = `ERROR: ${e.message}`;
+  }
+
+  res.json(result);
 });
 
 export default router;

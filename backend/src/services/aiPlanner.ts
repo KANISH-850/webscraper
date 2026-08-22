@@ -52,7 +52,7 @@ IMPORTANT: DO NOT WRAP YOUR RESPONSE IN MARKDOWN BLOCKQUOTES. JUST RAW JSON.
     try {
         const result = await groq.chat.completions.create({
             messages: [{ role: 'user', content: prompt }],
-            model: 'openai/gpt-oss-20b',
+            model: process.env.AI_MODEL || 'openai/gpt-oss-20b',
             temperature: 0.1,
             response_format: { type: 'json_object' }
         });
