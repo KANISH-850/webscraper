@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Plus, Globe, Play, Activity, AlertTriangle, CheckCircle2, Clock, Bug, ChevronRight } from 'lucide-react';
+import { Plus, Globe, Activity, AlertTriangle, CheckCircle2, Clock, Bug, ChevronRight } from 'lucide-react';
 import { Link } from 'react-router-dom';
 
 export const Scrapers = () => {

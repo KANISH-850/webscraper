@@ -1,6 +1,6 @@
-import React, { useState, useEffect } from 'react';
+import { useState, useEffect } from 'react';
 import { useParams } from 'react-router-dom';
-import { Play, Bug, Database, Code, CheckCircle2, AlertTriangle, AlertCircle, Wrench, RotateCw, ExternalLink, FileText, Info } from 'lucide-react';
+import { Play, Bug, Database, Code, CheckCircle2, AlertTriangle, AlertCircle, Wrench, RotateCw, ExternalLink, Info } from 'lucide-react';
 
 export const ScraperDetail = () => {
   const { id } = useParams();
@@ -57,20 +57,23 @@ export const ScraperDetail = () => {
       const data = await res.json();
       
       if (res.ok) {
-        addLog(`FETCH_COMPLETED: Retrieved live HTML.`);
-        addLog(`PLAN_GENERATED: AI Extraction planner initialized.`);
-        addLog(`EXTRACTION_COMPLETED: Cheerio applied CSS selectors.`);
+        const records = data.data || [];
+        const count = records.length;
+        const targetName = scraper?.name || 'target';
+        addLog(`FETCH_COMPLETED: Retrieved ${targetName} data.`);
+        addLog(`EXTRACTION_COMPLETED: Received ${count} records.`);
         addLog(`VALIDATION_STARTED: Validating against expected schema...`);
         
-        setResults(data.data || []);
+        setResults(records);
         
         if (isDemoFailure) {
            addLog(`VALIDATION_FAILED: Schema drift detected (Missing fields).`);
         } else {
            addLog(`VALIDATION_PASSED: Data structure matches expectations.`);
+           addLog(`DATA_RENDERED: ${count} ${targetName} records displayed.`);
         }
       } else {
-        addLog(`VALIDATION_FAILED: ${data.error} | ${data.run?.validation_errors || ''}`);
+        addLog(`VALIDATION_FAILED: ${data.error || 'Failed to trigger scraper'} ${data.run?.validation_errors ? `| ${data.run.validation_errors}` : ''}`);
       }
       fetchScraper();
     } catch (e: any) {
@@ -153,14 +156,18 @@ export const ScraperDetail = () => {
     StatusIcon = CheckCircle2;
   }
 
-  // Exclude _provenance from the normal data table
+  // Exclude _provenance and obsolete fields from the normal data table
   let keys: string[] = [];
   if (results && results.length > 0 && typeof results[0] === 'object') {
-     keys = Object.keys(results[0]).filter(k => k !== '_provenance');
+     keys = Object.keys(results[0]).filter(k => k !== '_provenance' && k.toLowerCase() !== 'links');
   } else if (scraper.schemas && scraper.schemas.length > 0) {
      try {
        const plan = JSON.parse(scraper.schemas[0].expected_schema);
-       keys = plan.fields.map((f: any) => f.name);
+       if (plan.fields && Array.isArray(plan.fields)) {
+         keys = plan.fields.map((f: any) => f.name).filter((k: string) => k !== '_provenance' && k.toLowerCase() !== 'links');
+       } else if (typeof plan === 'object') {
+         keys = Object.keys(plan).filter(k => k !== '_provenance' && k.toLowerCase() !== 'links');
+       }
      } catch(e) {}
   }
 

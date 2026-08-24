@@ -1,57 +1,148 @@
 import { PrismaClient } from '@prisma/client';
-import { fetchWithBrightData, prepareHtmlForAI } from './brightData';
+import { fetchWithBrightData, prepareHtmlForAI, diagnoseAndSyncSchema, CURRENT_COLLECTOR_SCHEMA } from './brightData';
 import { analyzeSchemaDrift } from './aiDiagnosis';
 import { ExtractionPlan } from './aiPlanner';
 import { executeExtractionPlan } from './cheerioExtractor';
-import { validateScrapedData } from './validation';
+import { validateScrapedData, sanitizeExpectedSchema } from './validation';
 
 const prisma = new PrismaClient();
 
 export async function triggerHealingProcess(scraper: any, runId: string) {
-  let attempt;
+  let attempt: any;
   try {
     const run = await prisma.scraperRun.findUnique({ where: { id: runId } });
     if (!run) throw new Error("Run not found");
 
-    const schemaRecord = await prisma.scraperSchema.findFirst({
-        where: { scraper_id: scraper.id },
-        orderBy: { created_at: 'desc' }
-    });
-    if (!schemaRecord) throw new Error("No previous schema exists to heal from.");
-    
-    const oldPlan = JSON.parse(schemaRecord.expected_schema) as ExtractionPlan;
+    const failureReason = run.validation_errors || "Unknown structural failure";
 
     attempt = await prisma.healingAttempt.create({
       data: {
-        scraper_id: scraper.id,
         run_id: runId,
-        status: 'HEALING',
-        failure_reason: run.validation_errors || "Unknown structural failure"
+        status: 'PENDING',
+        diagnosis: failureReason,
+        repair_strategy: 'Evaluating schema vs HTML healing path...'
       }
     });
 
     await prisma.scraper.update({
-        where: { id: scraper.id },
-        data: { status: 'HEALING' }
+      where: { id: scraper.id },
+      data: { status: 'HEALING' }
     });
 
+    // -------------------------------------------------------------
+    // PATH 1: SCHEMA DIAGNOSIS & RECOVERY (for Bright Data schema issues)
+    // -------------------------------------------------------------
+    const isSchemaFailure = failureReason.includes('output_schema_incompatible') ||
+                            failureReason.includes('input_schema_incompatible') ||
+                            failureReason.includes('BRIGHT_DATA_TRIGGER_FAILED') ||
+                            failureReason.includes('SCHEMA_VALIDATION_FAILED');
+
+    if (isSchemaFailure) {
+      console.log(`[Healing] Identified schema-level issue for ${scraper.url}. Initiating schema synchronization...`);
+      
+      const apiKey = process.env.BRIGHT_DATA_API_KEY?.trim().replace(/^["']|["']$/g, '') || '';
+      const collectorId = scraper.collector_id || process.env.BRIGHT_DATA_COLLECTOR_ID?.split('&')[0]?.trim() || '';
+
+      const syncResult = await diagnoseAndSyncSchema(collectorId, scraper.url, apiKey);
+      const synchronizedSchema = syncResult.schema || CURRENT_COLLECTOR_SCHEMA;
+
+      // Update or create schema record in database
+      await prisma.scraperSchema.create({
+        data: {
+          scraper_id: scraper.id,
+          expected_schema: JSON.stringify(synchronizedSchema)
+        }
+      });
+
+      const validation = validateScrapedData(syncResult.records || [], synchronizedSchema);
+
+      if (validation.isValid) {
+        await prisma.healingAttempt.update({
+          where: { id: attempt.id },
+          data: {
+            status: 'SUCCESS',
+            diagnosis: 'Bright Data collector schema synchronized with output definition (id, title, url as URL). Obsolete links removed.',
+            repair_strategy: JSON.stringify(synchronizedSchema)
+          }
+        });
+
+        const newRun = await prisma.scraperRun.create({
+          data: {
+            scraper_id: scraper.id,
+            status: 'HEALED',
+            record_count: (syncResult.records || []).length,
+            duration_ms: 0,
+            completed_at: new Date()
+          }
+        });
+
+        await prisma.scraperResult.create({
+          data: { run_id: newRun.id, data: JSON.stringify(syncResult.records || []) }
+        });
+
+        await prisma.scraper.update({
+          where: { id: scraper.id },
+          data: { status: 'HEALED', health_score: validation.dataQuality }
+        });
+
+        console.log(`[Healing] Successfully healed scraper ${scraper.id} via Schema Synchronization.`);
+        return;
+      }
+    }
+
+    // -------------------------------------------------------------
+    // PATH 2: GEMINI HTML & CSS SELECTOR HEALING (for DOM drift)
+    // -------------------------------------------------------------
+    console.log(`[Healing] Proceeding to Gemini HTML healing for ${scraper.url}`);
+    
+    const schemaRecord = await prisma.scraperSchema.findFirst({
+        where: { scraper_id: scraper.id },
+        orderBy: { created_at: 'desc' }
+    });
+
+    let oldPlan: ExtractionPlan;
+    if (schemaRecord) {
+      try {
+        oldPlan = JSON.parse(schemaRecord.expected_schema);
+      } catch {
+        oldPlan = { record_type: 'item', container_selector: 'body', fields: [] };
+      }
+    } else {
+      oldPlan = { record_type: 'item', container_selector: 'body', fields: [] };
+    }
+
     // 1. Re-fetch Live HTML
-    console.log(`[Healing] Fetching live HTML for ${scraper.url}`);
-    const { html: rawHtml, method } = await fetchWithBrightData(scraper.url);
+    const fetchResult = await fetchWithBrightData(scraper.url, scraper.collector_id);
+    if (!fetchResult.html) {
+      // If direct records returned, validate directly
+      if (fetchResult.records) {
+        const validation = validateScrapedData(fetchResult.records, CURRENT_COLLECTOR_SCHEMA);
+        await prisma.scraperResult.create({
+          data: { run_id: run.id, data: JSON.stringify(fetchResult.records) }
+        });
+        await prisma.scraper.update({
+          where: { id: scraper.id },
+          data: { status: 'HEALED', health_score: validation.dataQuality }
+        });
+        return;
+      }
+      throw new Error("HTML_FETCH_FAILED: Unable to retrieve HTML content for DOM repair.");
+    }
+
+    const rawHtml = fetchResult.html;
     const normalized = prepareHtmlForAI(rawHtml);
 
-    // 2. AI Diagnosis
-    console.log(`[Healing] Analyzing drift...`);
+    // 2. AI Diagnosis with Gemini
+    console.log(`[Healing] Analyzing HTML structural drift with Gemini AI...`);
     const { diagnosis, newPlan, confidence } = await analyzeSchemaDrift(
         normalized, 
         oldPlan, 
         run.validation_errors || "", 
-        "Recover the original structure"
+        scraper.extraction_prompt || "Recover the original structure"
     );
 
     // 3. Save new Plan
-    // (Note: Removed 'version' from here to match previous schema fix)
-    const newSchemaRecord = await prisma.scraperSchema.create({
+    await prisma.scraperSchema.create({
         data: {
             scraper_id: scraper.id,
             expected_schema: JSON.stringify(newPlan)
@@ -59,12 +150,14 @@ export async function triggerHealingProcess(scraper: any, runId: string) {
     });
 
     // 4. Re-run Extraction with NEW plan
-    console.log(`[Healing] Executing new extraction plan...`);
-    const results = executeExtractionPlan(rawHtml, newPlan, scraper.url, method);
+    console.log(`[Healing] Executing repaired extraction plan...`);
+    const results = executeExtractionPlan(rawHtml, newPlan, scraper.url, fetchResult.method);
 
     // 5. Validation
     const validationSchema: any = {};
-    oldPlan.fields.forEach(f => { validationSchema[f.name] = f.type; });
+    if (newPlan.fields && Array.isArray(newPlan.fields)) {
+      newPlan.fields.forEach(f => { validationSchema[f.name] = f.type; });
+    }
     const validation = validateScrapedData(results, validationSchema);
 
     // 6. Finalize
@@ -74,8 +167,7 @@ export async function triggerHealingProcess(scraper: any, runId: string) {
             data: {
                 status: 'SUCCESS',
                 diagnosis: diagnosis,
-                repair_strategy: JSON.stringify(newPlan.fields),
-                completed_at: new Date()
+                repair_strategy: JSON.stringify(newPlan.fields)
             }
         });
 
@@ -98,7 +190,7 @@ export async function triggerHealingProcess(scraper: any, runId: string) {
             data: { status: 'HEALED', health_score: validation.dataQuality }
         });
         
-        console.log(`[Healing] Successfully healed scraper ${scraper.id}`);
+        console.log(`[Healing] Successfully healed scraper ${scraper.id} via Gemini AI HTML repair.`);
     } else {
         throw new Error(`Repaired plan still failed validation: ${validation.errors.join(' | ')}`);
     }
@@ -108,7 +200,7 @@ export async function triggerHealingProcess(scraper: any, runId: string) {
     if (attempt) {
         await prisma.healingAttempt.update({
             where: { id: attempt.id },
-            data: { status: 'FAILED', diagnosis: err.message, completed_at: new Date() }
+            data: { status: 'FAILED', diagnosis: err.message }
         });
     }
     await prisma.scraper.update({

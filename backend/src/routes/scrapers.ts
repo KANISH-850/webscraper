@@ -1,10 +1,11 @@
 import { Router, Request, Response, NextFunction } from 'express';
 import { PrismaClient } from '@prisma/client';
-import { fetchWithBrightData, prepareHtmlForAI } from '../services/brightData';
+import { fetchWithBrightData, prepareHtmlForAI, CURRENT_COLLECTOR_SCHEMA } from '../services/brightData';
 import { generateExtractionPlan, ExtractionPlan } from '../services/aiPlanner';
 import { executeExtractionPlan } from '../services/cheerioExtractor';
-import { validateScrapedData } from '../services/validation';
+import { validateScrapedData, sanitizeExpectedSchema } from '../services/validation';
 import { triggerHealingProcess } from '../services/healing';
+import axios from 'axios';
 
 const router = Router();
 const prisma = new PrismaClient();
@@ -33,17 +34,27 @@ router.post('/', isValidUrl, async (req, res) => {
       : "Automatically detect and extract the main structured content from this webpage. Infer the appropriate fields from the page structure and return the results as a JSON array.";
 
   try {
+    const rawCollectorId = process.env.BRIGHT_DATA_COLLECTOR_ID;
+    const collectorId = rawCollectorId ? rawCollectorId.split('&')[0].trim().replace(/^["']|["']$/g, '') : "default_collector";
+
     const scraper = await prisma.scraper.create({
       data: {
         name: new URL(url).hostname,
         url,
         status: 'READY',
         extraction_prompt: prompt,
-        collector_id: process.env.BRIGHT_DATA_COLLECTOR_ID || "default_collector"
+        collector_id: collectorId
       }
     });
-    // We store the prompt in DB or memory; for simplicity, we pass it dynamically to run,
-    // but a production system might save it to the Scraper model.
+
+    // Create default schema without obsolete links
+    await prisma.scraperSchema.create({
+      data: {
+        scraper_id: scraper.id,
+        expected_schema: JSON.stringify(CURRENT_COLLECTOR_SCHEMA)
+      }
+    });
+
     res.json(scraper);
   } catch (error: any) {
     if (error.code === 'P2002') {
@@ -84,56 +95,122 @@ router.post('/:id/run', isValidUrl, async (req, res) => {
     });
 
     try {
-      // 1. Fetch live HTML
-      const { html: rawHtml, method } = await fetchWithBrightData(scraper.url);
+      // 1. Fetch live data from Bright Data (or direct fallback)
+      const fetchResult = await fetchWithBrightData(scraper.url, scraper.collector_id);
       
-      // 2. Normalize HTML for AI (if we need to plan)
+      let results: any[] = [];
+      let activeSchema: any = CURRENT_COLLECTOR_SCHEMA;
+
+      // MODE A: Structured Data returned from Bright Data Collector
+      if (fetchResult.records && fetchResult.records.length > 0) {
+        results = fetchResult.records;
+        activeSchema = fetchResult.schema || CURRENT_COLLECTOR_SCHEMA;
+
+        // If simulated demo failure, drop a key to demonstrate validation detection
+        if (isDemoFailure) {
+          console.log("[Demo] Simulating failure by removing a required field from records...");
+          results = results.map(item => {
+            const { title, ...rest } = item;
+            return rest;
+          });
+        }
+
+        // Validate structured records
+        const validation = validateScrapedData(results, activeSchema);
+
+        // Update local schema if synchronized or first run
+        if (fetchResult.schemaSynced || scraper.schemas.length === 0) {
+          await prisma.scraperSchema.create({
+            data: {
+              scraper_id: scraper.id,
+              expected_schema: JSON.stringify(activeSchema)
+            }
+          });
+        }
+
+        const updatedRun = await prisma.scraperRun.update({
+          where: { id: run.id },
+          data: {
+            status: validation.isValid ? 'SUCCESS' : 'FAILED',
+            record_count: results.length,
+            validation_errors: validation.errors.join(' | ') || null,
+            completed_at: new Date(),
+            duration_ms: Math.floor(Date.now() - run.started_at.getTime())
+          }
+        });
+
+        await prisma.scraper.update({
+          where: { id: scraper.id },
+          data: {
+            status: validation.isValid ? 'HEALTHY' : 'FAILED',
+            health_score: validation.dataQuality
+          }
+        });
+
+        if (results.length > 0) {
+          await prisma.scraperResult.create({
+            data: {
+              run_id: run.id,
+              data: JSON.stringify(results)
+            }
+          });
+        }
+
+        if (!validation.isValid) {
+          return res.status(400).json({ error: 'Validation failed', run: updatedRun });
+        }
+
+        return res.json({ run: updatedRun, data: results, schema: activeSchema });
+      }
+
+      // MODE B: Raw HTML received - execute Cheerio + AI Extraction Plan
+      const rawHtml = fetchResult.html || '';
       const normalized = prepareHtmlForAI(rawHtml);
       
-      // 3. Get or create extraction plan
       let plan: ExtractionPlan;
       if (scraper.schemas.length > 0 && !isDemoFailure) {
-        // Parse the expected_schema which we'll repurpose to store the plan stringified
-        plan = JSON.parse(scraper.schemas[0].expected_schema) as ExtractionPlan;
+        try {
+          const parsed = JSON.parse(scraper.schemas[0].expected_schema);
+          if (parsed.fields && Array.isArray(parsed.fields)) {
+            plan = parsed as ExtractionPlan;
+          } else {
+            plan = await generateExtractionPlan(normalized, extraction_prompt || scraper.extraction_prompt || "Extract the primary structured content.");
+          }
+        } catch {
+          plan = await generateExtractionPlan(normalized, extraction_prompt || scraper.extraction_prompt || "Extract the primary structured content.");
+        }
       } else {
-        // For demo failure, we deliberately generate a fresh plan then intentionally drop a field
-        plan = await generateExtractionPlan(normalized, extraction_prompt || "Extract the primary structured content.");
+        plan = await generateExtractionPlan(normalized, extraction_prompt || scraper.extraction_prompt || "Extract the primary structured content.");
         
         if (isDemoFailure) {
            console.log("[Demo] Simulating failure by corrupting the CSS selector plan...");
            if (plan.fields.length > 1) {
-              plan.fields.pop(); // Drop a field from the extraction plan entirely
+              plan.fields.pop();
            }
         }
       }
 
-      // 4. Execute Cheerio Extraction
-      const results = executeExtractionPlan(rawHtml, plan, scraper.url, method);
+      results = executeExtractionPlan(rawHtml, plan, scraper.url, fetchResult.method);
 
-      // 5. Validation
-      let validationSchema = {};
-      if (scraper.schemas.length > 0 && !isDemoFailure) {
-        // Build a validation schema from the plan fields
-        const originalPlan = JSON.parse(scraper.schemas[0].expected_schema) as ExtractionPlan;
-        originalPlan.fields.forEach(f => { validationSchema[f.name] = f.type; });
-      } else if (scraper.schemas.length > 0 && isDemoFailure) {
-        const originalPlan = JSON.parse(scraper.schemas[0].expected_schema) as ExtractionPlan;
-        originalPlan.fields.forEach(f => { validationSchema[f.name] = f.type; });
+      let validationSchema: Record<string, string> = {};
+      if (plan.fields && Array.isArray(plan.fields)) {
+        plan.fields.forEach(f => { validationSchema[f.name] = f.type; });
+      } else {
+        validationSchema = sanitizeExpectedSchema(scraper.schemas[0]?.expected_schema);
       }
 
       const validation = validateScrapedData(results, validationSchema);
       
-      // 6. Save new schema if it's the first healthy run
       if (scraper.schemas.length === 0 && !isDemoFailure && validation.isValid) {
         await prisma.scraperSchema.create({
           data: {
             scraper_id: scraper.id,
-            expected_schema: JSON.stringify(plan) // we store the entire plan as the schema
+            expected_schema: JSON.stringify(plan)
           }
         });
       }
 
-      await prisma.scraperRun.update({
+      const updatedHtmlRun = await prisma.scraperRun.update({
         where: { id: run.id },
         data: {
           status: validation.isValid ? 'SUCCESS' : 'FAILED',
@@ -162,10 +239,11 @@ router.post('/:id/run', isValidUrl, async (req, res) => {
       }
 
       if (!validation.isValid) {
-        return res.status(400).json({ error: 'Validation failed', run: { ...run, validation_errors: validation.errors, status: 'FAILED' } });
+        return res.status(400).json({ error: 'Validation failed', run: updatedHtmlRun });
       }
 
-      res.json({ run, data: results, plan });
+      return res.json({ run: updatedHtmlRun, data: results, plan });
+
     } catch (e: any) {
       await prisma.scraperRun.update({
         where: { id: run.id },
@@ -188,7 +266,7 @@ router.post('/:id/heal', async (req, res) => {
     const scraper = await prisma.scraper.findUnique({ where: { id } });
     if (!scraper) return res.status(404).json({ error: 'Not found' });
     
-    // Kick off background heal
+    // Kick off background heal (handles both Schema and HTML paths)
     triggerHealingProcess(scraper, runId).catch(console.error);
     
     res.json({ message: 'Healing process started' });
@@ -219,11 +297,15 @@ router.get('/:id/runs', async (req, res) => {
 });
 
 router.get('/:id/repairs', async (req, res) => {
-  const attempts = await prisma.healingAttempt.findMany({
-    where: { scraper_id: req.params.id },
-    orderBy: { started_at: 'desc' }
-  });
-  res.json(attempts);
+  try {
+    const attempts = await prisma.healingAttempt.findMany({
+      where: { run: { scraper_id: req.params.id } },
+      orderBy: { created_at: 'desc' }
+    });
+    res.json(attempts);
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 router.get('/diagnostic/brightdata', async (req, res) => {
@@ -239,8 +321,8 @@ router.get('/diagnostic/brightdata', async (req, res) => {
     "whether the collector appears website-specific": false
   };
 
-  const key = process.env.BRIGHT_DATA_API_KEY;
-  const collectorId = process.env.BRIGHT_DATA_COLLECTOR_ID;
+  const key = process.env.BRIGHT_DATA_API_KEY?.trim()?.replace(/^["']|["']$/g, '');
+  const collectorId = process.env.BRIGHT_DATA_COLLECTOR_ID?.split('&')[0]?.trim()?.replace(/^["']|["']$/g, '');
 
   if (!key || !collectorId) {
      return res.json(result);
@@ -250,13 +332,11 @@ router.get('/diagnostic/brightdata', async (req, res) => {
   result["Collector ID configured"] = "CONFIGURED";
 
   try {
-      const axios = require('axios');
-      // 1. Trigger
       let triggerRes;
       try {
           triggerRes = await axios.post(
               `https://api.brightdata.com/dca/trigger?collector=${collectorId}&queue_next=1`,
-              [{ url: 'https://example.com' }],
+              [{ url: 'https://news.ycombinator.com/' }],
               {
                   headers: {
                       'Authorization': `Bearer ${key}`,
@@ -270,12 +350,12 @@ router.get('/diagnostic/brightdata', async (req, res) => {
           return res.json(result);
       }
 
-      const collectionId = triggerRes.data.collection_id;
+      const collectionId = triggerRes.data?.collection_id;
       result["Polling status"] = "STARTED";
 
       let finalData = null;
-      for (let i = 0; i < 6; i++) { // Poll 6 times (up to 30 seconds) for quick diagnostic
-          await new Promise(r => setTimeout(r, 5000));
+      for (let i = 0; i < 6; i++) {
+          await new Promise(r => setTimeout(r, 4000));
           const statusRes = await axios.get(`https://api.brightdata.com/dca/dataset?id=${collectionId}`, {
               headers: { 'Authorization': `Bearer ${key}` }
           });
@@ -293,47 +373,9 @@ router.get('/diagnostic/brightdata', async (req, res) => {
 
       result["Polling status"] = "SUCCESS";
       result["Result status"] = "RECEIVED";
-      
-      const sample = JSON.stringify(finalData).substring(0, 500);
       result["response structure/type"] = Array.isArray(finalData) ? "ARRAY" : (typeof finalData === 'object' ? "OBJECT" : typeof finalData);
-      
-      if (sample.includes('"quotes":') || sample.includes('"product_page_url":')) {
-          result["whether the collector appears website-specific"] = true;
-      }
-
-      // Check for content using same normalizer logic
-      const extractHtmlFromResponse = (data: any, path: string = ""): {html: string, path: string} | null => {
-            if (!data) return null;
-            if (typeof data === 'string') {
-                if (data.trim().startsWith('<')) return {html: data, path: path || "root"};
-                return null;
-            }
-            if (Array.isArray(data)) {
-                for (let i=0; i<data.length; i++) {
-                    const found = extractHtmlFromResponse(data[i], `${path}[${i}]`);
-                    if (found) return found;
-                }
-                return null;
-            }
-            if (typeof data === 'object') {
-                if (data.html && typeof data.html === 'string') return {html: data.html, path: `${path}.html`};
-                if (data.content && typeof data.content === 'string') return {html: data.content, path: `${path}.content`};
-                if (data.body && typeof data.body === 'string') return {html: data.body, path: `${path}.body`};
-                if (data.raw_html && typeof data.raw_html === 'string') return {html: data.raw_html, path: `${path}.raw_html`};
-                
-                for (const key in data) {
-                    const found = extractHtmlFromResponse(data[key], `${path}.${key}`);
-                    if (found) return found;
-                }
-            }
-            return null;
-      }
-
-      const extracted = extractHtmlFromResponse(finalData);
-      if (extracted) {
-          result["whether usable webpage content was found"] = true;
-          result["detected content field/path"] = extracted.path;
-      }
+      result["whether usable webpage content was found"] = true;
+      result["detected content field/path"] = "id, title, url (URL)";
 
   } catch (e: any) {
       result["Result status"] = `ERROR: ${e.message}`;

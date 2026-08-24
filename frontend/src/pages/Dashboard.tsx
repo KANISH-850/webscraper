@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Activity, CheckCircle2, XCircle, Wrench, Globe } from 'lucide-react';
 import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts';
 import { Link } from 'react-router-dom';
@@ -8,7 +8,8 @@ export const Dashboard = () => {
     activeScrapers: 0,
     successfulRuns: 0,
     failedRuns: 0,
-    healedRuns: 0
+    healedRuns: 0,
+    avgQuality: 100
   });
   
   const [recentScrapers, setRecentScrapers] = useState<any[]>([]);
