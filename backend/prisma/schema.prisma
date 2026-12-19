@@ -15,6 +15,8 @@ model Scraper {
   collector_id      String
   status            String            @default("HEALTHY") // HEALTHY, WARNING, FAILED, HEALING, HEALED
   health_score      Int               @default(100)
+  extraction_mode   String            @default("AUTO") // AUTO, DIRECT_HTTP, STRUCTURED_DATA, BROWSER, BRIGHT_DATA
+  pagination_config String?           // JSON pagination settings
   created_at        DateTime          @default(now())
   updated_at        DateTime          @updatedAt
   runs              ScraperRun[]
@@ -22,6 +24,7 @@ model Scraper {
   snapshots         PageSnapshot[]
   config_versions   ScraperConfigVersion[]
   healing_memories  HealingMemory[]
+  strategy_memories ExtractionStrategyMemory[]
 }
 
 model ScraperRun {
@@ -35,6 +38,9 @@ model ScraperRun {
   started_at       DateTime          @default(now())
   completed_at     DateTime?
   is_demo          Boolean           @default(false)
+  extraction_method String?
+  execution_mode   String            @default("LIVE") // LIVE, DEMO, TEST
+  attempt_history  String?           // JSON array of routing/adapter attempts
   scraper          Scraper           @relation(fields: [scraper_id], references: [id])
   results          ScraperResult[]
   healing_attempts HealingAttempt[]
@@ -112,4 +118,19 @@ model HealingMemory {
   outcome            String   // SUCCESS, FAILED
   created_at         DateTime @default(now())
   scraper            Scraper  @relation(fields: [scraper_id], references: [id], onDelete: Cascade)
+}
+
+model ExtractionStrategyMemory {
+  id              String   @id @default(uuid())
+  scraper_id      String
+  method          String   // DIRECT_HTTP, STRUCTURED_DATA, BROWSER, BRIGHT_DATA
+  success_count   Int      @default(0)
+  failure_count   Int      @default(0)
+  avg_duration_ms Int      @default(0)
+  last_quality    Int      @default(100)
+  last_error_code String?
+  last_used_at    DateTime @default(now())
+  scraper         Scraper  @relation(fields: [scraper_id], references: [id], onDelete: Cascade)
+
+  @@unique([scraper_id, method])
 }

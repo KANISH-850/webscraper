@@ -6,6 +6,8 @@ import { executeExtractionPlan } from '../services/cheerioExtractor';
 import { validateScrapedData, sanitizeExpectedSchema } from '../services/validation';
 import { triggerHealingProcess } from '../services/healing';
 import { getVersionHistory, rollbackToVersion } from '../services/configVersioning';
+import { ExtractionRouter } from '../services/extractionRouter';
+import { analyzeWebsiteCapabilities } from '../services/capabilityAnalyzer';
 import axios from 'axios';
 
 const router = Router();
@@ -374,6 +376,55 @@ router.post('/:id/rollback', async (req, res) => {
     res.json(activated);
   } catch (err: any) {
     res.status(400).json({ error: err.message });
+  }
+});
+
+router.get('/providers/availability', (req, res) => {
+  const routerInstance = new ExtractionRouter();
+  res.json(routerInstance.getAdapterAvailability());
+});
+
+router.patch('/:id/config', async (req, res) => {
+  try {
+    const id = String(req.params.id);
+    const { extraction_mode, pagination_config } = req.body;
+    const validModes = ['AUTO', 'DIRECT_HTTP', 'STRUCTURED_DATA', 'BROWSER', 'BRIGHT_DATA'];
+    if (extraction_mode && !validModes.includes(extraction_mode)) {
+      return res.status(400).json({ error: 'Invalid extraction_mode' });
+    }
+    const updated = await prisma.scraper.update({
+      where: { id },
+      data: {
+        ...(extraction_mode ? { extraction_mode } : {}),
+        ...(pagination_config !== undefined ? { pagination_config: typeof pagination_config === 'string' ? pagination_config : JSON.stringify(pagination_config) } : {}),
+      },
+    });
+    res.json(updated);
+  } catch (err: any) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+router.get('/:id/strategies', async (req, res) => {
+  try {
+    const id = String(req.params.id);
+    const strategies = await prisma.extractionStrategyMemory.findMany({
+      where: { scraper_id: id },
+      orderBy: { last_used_at: 'desc' },
+    });
+    res.json(strategies);
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.post('/:id/capabilities', async (req, res) => {
+  try {
+    const { html, containerSelector } = req.body;
+    const profile = analyzeWebsiteCapabilities(html || '', containerSelector);
+    res.json(profile);
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
   }
 });
 
