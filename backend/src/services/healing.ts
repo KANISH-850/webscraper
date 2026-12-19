@@ -1,5 +1,5 @@
 import { PrismaClient } from '@prisma/client';
-import { fetchWithBrightData, prepareHtmlForAI, diagnoseAndSyncSchema, CURRENT_COLLECTOR_SCHEMA } from './brightData';
+import { fetchWithBrightData, prepareHtmlForAI, diagnoseAndSyncSchema, CURRENT_COLLECTOR_SCHEMA, NON_RECOVERABLE_ERRORS } from './brightData';
 import { analyzeSchemaDrift } from './aiDiagnosis';
 import { ExtractionPlan } from './aiPlanner';
 import { executeExtractionPlan } from './cheerioExtractor';
@@ -14,6 +14,24 @@ export async function triggerHealingProcess(scraper: any, runId: string) {
     if (!run) throw new Error("Run not found");
 
     const failureReason = run.validation_errors || "Unknown structural failure";
+
+    const isNonRecoverable = NON_RECOVERABLE_ERRORS.some(code => failureReason.includes(code));
+    if (isNonRecoverable) {
+      console.warn(`[Healing] Skipping AI self-healing for non-recoverable provider error: ${failureReason}`);
+      await prisma.healingAttempt.create({
+        data: {
+          run_id: runId,
+          status: 'FAILED',
+          diagnosis: `Non-recoverable provider error: ${failureReason}`,
+          repair_strategy: 'NONE (Provider/configuration error cannot be fixed by AI selector repair)'
+        }
+      });
+      await prisma.scraper.update({
+        where: { id: scraper.id },
+        data: { status: 'FAILED' }
+      });
+      return;
+    }
 
     attempt = await prisma.healingAttempt.create({
       data: {
@@ -141,27 +159,25 @@ export async function triggerHealingProcess(scraper: any, runId: string) {
         scraper.extraction_prompt || "Recover the original structure"
     );
 
-    // 3. Save new Plan
-    await prisma.scraperSchema.create({
-        data: {
-            scraper_id: scraper.id,
-            expected_schema: JSON.stringify(newPlan)
-        }
-    });
-
-    // 4. Re-run Extraction with NEW plan
+    // 3. Re-run Extraction with NEW plan (before persisting, so failed repairs don't overwrite working schemas)
     console.log(`[Healing] Executing repaired extraction plan...`);
     const results = executeExtractionPlan(rawHtml, newPlan, scraper.url, fetchResult.method);
 
-    // 5. Validation
+    // 4. Validation
     const validationSchema: any = {};
     if (newPlan.fields && Array.isArray(newPlan.fields)) {
       newPlan.fields.forEach(f => { validationSchema[f.name] = f.type; });
     }
     const validation = validateScrapedData(results, validationSchema);
 
-    // 6. Finalize
+    // 5. Finalize (only persist newPlan if validation succeeds)
     if (validation.isValid) {
+        await prisma.scraperSchema.create({
+            data: {
+                scraper_id: scraper.id,
+                expected_schema: JSON.stringify(newPlan)
+            }
+        });
         await prisma.healingAttempt.update({
             where: { id: attempt.id },
             data: {

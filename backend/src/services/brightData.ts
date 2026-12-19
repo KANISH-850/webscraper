@@ -194,20 +194,61 @@ export async function diagnoseAndSyncSchema(collectorId: string, url: string, ap
  * Handles normal triggers, detects schema incompatibilities, performs automatic schema
  * synchronization, and processes both direct structured records and raw HTML DOM.
  */
+export type FailureClassification =
+    | 'PROVIDER_CONFIGURATION_ERROR'
+    | 'AUTHENTICATION_ERROR'
+    | 'COLLECTOR_NOT_FOUND'
+    | 'RATE_LIMIT_ERROR'
+    | 'NETWORK_ERROR'
+    | 'SELECTOR_DRIFT'
+    | 'SCHEMA_DRIFT'
+    | 'EMPTY_EXTRACTION';
+
+export const NON_RECOVERABLE_ERRORS: FailureClassification[] = [
+    'PROVIDER_CONFIGURATION_ERROR',
+    'AUTHENTICATION_ERROR',
+    'COLLECTOR_NOT_FOUND',
+    'RATE_LIMIT_ERROR',
+    'NETWORK_ERROR',
+];
+
+export function classifyBrightDataError(err: any): { classification: FailureClassification; message: string } {
+    const status = err?.response?.status;
+    const errData = err?.response?.data;
+    const errMsg = errData?.error?.message || (typeof errData?.error === 'string' ? errData.error : err?.message || 'Unknown error');
+
+    if (status === 401 || status === 403 || /unauthorized|invalid.*key|forbidden/i.test(errMsg)) {
+        return { classification: 'AUTHENTICATION_ERROR', message: `AUTHENTICATION_ERROR: Bright Data authentication failed (${status || '401'}). Check BRIGHT_DATA_API_KEY.` };
+    }
+    if (status === 404 || /collector not found/i.test(errMsg)) {
+        return { classification: 'COLLECTOR_NOT_FOUND', message: `COLLECTOR_NOT_FOUND: Bright Data collector not found. Verify BRIGHT_DATA_COLLECTOR_ID.` };
+    }
+    if (status === 429 || /rate limit|too many requests/i.test(errMsg)) {
+        return { classification: 'RATE_LIMIT_ERROR', message: `RATE_LIMIT_ERROR: Bright Data rate limit exceeded. Please retry later.` };
+    }
+    if (err?.code === 'ETIMEDOUT' || err?.code === 'ECONNRESET' || err?.code === 'ENOTFOUND' || err?.code === 'ECONNABORTED' || /ETIMEDOUT|ECONNRESET/i.test(errMsg)) {
+        return { classification: 'NETWORK_ERROR', message: `NETWORK_ERROR: Connection to Bright Data API failed (${err?.code || 'timeout'}).` };
+    }
+    return { classification: 'PROVIDER_CONFIGURATION_ERROR', message: `PROVIDER_CONFIGURATION_ERROR: Could not trigger Bright Data collector. ${errMsg}` };
+}
+
 export async function fetchWithBrightData(url: string, collectorIdOverride?: string): Promise<BrightDataResult> {
     const BRIGHT_DATA_API_KEY = process.env.BRIGHT_DATA_API_KEY?.trim().replace(/^["']|["']$/g, '');
-    const rawCollectorId = collectorIdOverride || process.env.BRIGHT_DATA_COLLECTOR_ID;
-    const BRIGHT_DATA_COLLECTOR_ID = rawCollectorId ? rawCollectorId.split('&')[0].trim().replace(/^["']|["']$/g, '') : undefined;
+    const envCollectorId = process.env.BRIGHT_DATA_COLLECTOR_ID?.split('&')[0].trim().replace(/^["']|["']$/g, '');
+    const overrideId = collectorIdOverride && collectorIdOverride !== 'default_collector'
+        ? collectorIdOverride.split('&')[0].trim().replace(/^["']|["']$/g, '')
+        : undefined;
+    const BRIGHT_DATA_COLLECTOR_ID = envCollectorId || overrideId;
     const ALLOW_FALLBACK = process.env.SCRAPER_ALLOW_DIRECT_FALLBACK === 'true';
 
-    const hasBrightDataConfig = BRIGHT_DATA_API_KEY && BRIGHT_DATA_COLLECTOR_ID;
+    const hasBrightDataConfig = Boolean(BRIGHT_DATA_API_KEY && BRIGHT_DATA_COLLECTOR_ID);
 
     if (!hasBrightDataConfig) {
         if (ALLOW_FALLBACK) {
             console.warn(`[BrightData] Missing config, falling back to direct HTTP for: ${url}`);
             return await fetchDirect(url);
         }
-        throw new Error("MISSING_PROVIDER_CREDENTIALS: Live scraping is unavailable because Bright Data is not fully configured (API_KEY, COLLECTOR_ID).");
+        throw new Error("PROVIDER_CONFIGURATION_ERROR: Live scraping is unavailable because Bright Data is not fully configured (BRIGHT_DATA_API_KEY, BRIGHT_DATA_COLLECTOR_ID).");
     }
     
     const triggerUrl = `https://api.brightdata.com/dca/trigger?collector=${BRIGHT_DATA_COLLECTOR_ID}&queue_next=1`;
@@ -235,24 +276,8 @@ export async function fetchWithBrightData(url: string, collectorIdOverride?: str
             const errCode = errData?.error?.code || '';
             const errMsg = errData?.error?.message || (typeof errData?.error === 'string' ? errData.error : err.message);
 
-            // Handle network timeouts
-            if (err.code === 'ETIMEDOUT' || err.message?.includes('ETIMEDOUT')) {
-                throw new Error(`NETWORK_TIMEOUT: Connection to Bright Data API timed out (ETIMEDOUT). The remote host 3.232.8.188 is temporarily unreachable.`);
-            }
-
-            // Check if error is a Schema Incompatibility error
-            if (
-                errCode === 'output_schema_incompatible' ||
-                errCode === 'input_schema_incompatible' ||
-                errMsg.includes('incompatible with output schema') ||
-                errMsg.includes('incompatible with input schema')
-            ) {
-                console.log(`[BrightData] [Classification: SCHEMA_INCOMPATIBILITY] Output/Input schema incompatibility detected from Bright Data API.`);
-                console.log(`[BrightData] Initiating safe 1-time schema diagnosis and recovery retry...`);
-                return await diagnoseAndSyncSchema(BRIGHT_DATA_COLLECTOR_ID, url, BRIGHT_DATA_API_KEY);
-            }
-
-            throw new Error(`BRIGHT_DATA_TRIGGER_FAILED: Could not trigger collector. ${JSON.stringify(errData || err.message)}`);
+            const classified = classifyBrightDataError(err);
+            throw new Error(classified.message);
         }
         
         const collectionId = triggerRes.data?.collection_id;

@@ -140,6 +140,19 @@ export const ScraperDetail = () => {
   if (!scraper) return <div className="p-8 text-gray-500 flex justify-center items-center h-full"><RotateCw className="animate-spin mr-2" /> Loading...</div>;
 
   const latestRun = scraper.runs?.[0];
+  const nonRecoverableErrors = [
+    'PROVIDER_CONFIGURATION_ERROR',
+    'AUTHENTICATION_ERROR',
+    'COLLECTOR_NOT_FOUND',
+    'RATE_LIMIT_ERROR',
+    'NETWORK_ERROR',
+  ];
+  const isNonRecoverableFailure = Boolean(
+    latestRun?.validation_errors &&
+    nonRecoverableErrors.some(code => latestRun.validation_errors.includes(code))
+  );
+  const extractionNeverOccurred = latestRun?.status === 'FAILED' && (latestRun?.record_count ?? 0) === 0;
+
   let statusColor = 'text-gray-500';
   let StatusIcon = AlertCircle;
   if (latestRun?.status === 'HEALTHY' || latestRun?.status === 'SUCCESS') {
@@ -192,7 +205,9 @@ export const ScraperDetail = () => {
             </div>
             <div className="flex justify-between border-b border-gray-800 pb-2">
               <span className="text-gray-500">Data Quality</span>
-              <span className={scraper.health_score < 70 ? 'text-red-400' : 'text-emerald-400'}>{scraper.health_score || 0}%</span>
+              <span className={extractionNeverOccurred ? 'text-gray-400' : (scraper.health_score < 70 ? 'text-red-400' : 'text-emerald-400')}>
+                {extractionNeverOccurred ? 'N/A' : `${scraper.health_score || 0}%`}
+              </span>
             </div>
             <div className="flex justify-between border-b border-gray-800 pb-2">
               <span className="text-gray-500">Records</span>
@@ -220,7 +235,7 @@ export const ScraperDetail = () => {
             >
               <Bug size={18} /> Simulate Website Change
             </button>
-            {(latestRun?.status === 'FAILED' || scraper.status === 'FAILED') && (
+            {(latestRun?.status === 'FAILED' || scraper.status === 'FAILED') && !isNonRecoverableFailure && (
               <button 
                 onClick={handleHeal}
                 disabled={isRunning}
