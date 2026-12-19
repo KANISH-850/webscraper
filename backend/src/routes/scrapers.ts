@@ -11,12 +11,36 @@ const router = Router();
 const prisma = new PrismaClient();
 
 // SSRF Protection
+const isPrivateOrLocalHost = (hostname: string): boolean => {
+  const h = hostname.toLowerCase();
+  if (['localhost', '127.0.0.1', '0.0.0.0', '::1', '[::1]', '169.254.169.254'].includes(h)) {
+    return true;
+  }
+  if (h.endsWith('.local') || h.endsWith('.internal')) {
+    return true;
+  }
+  if (/^10\./.test(h) || /^192\.168\./.test(h) || /^169\.254\./.test(h)) {
+    return true;
+  }
+  const match172 = h.match(/^172\.(\d+)\./);
+  if (match172) {
+    const second = parseInt(match172[1], 10);
+    if (second >= 16 && second <= 31) return true;
+  }
+  return false;
+};
+
 const isValidUrl = (req: Request, res: Response, next: NextFunction) => {
   const { url } = req.body;
-  if (!url) return next();
+  if (!url) {
+    if (req.method === 'POST' && req.path === '/') {
+      return res.status(400).json({ error: 'URL is required.' });
+    }
+    return next();
+  }
   try {
     const parsed = new URL(url);
-    if (['localhost', '127.0.0.1', '0.0.0.0'].includes(parsed.hostname) || !['http:', 'https:'].includes(parsed.protocol)) {
+    if (isPrivateOrLocalHost(parsed.hostname) || !['http:', 'https:'].includes(parsed.protocol)) {
       return res.status(400).json({ error: 'Please provide a valid public HTTP/HTTPS URL.' });
     }
   } catch {
@@ -65,21 +89,30 @@ router.post('/', isValidUrl, async (req, res) => {
 });
 
 router.get('/', async (req, res) => {
-  const scrapers = await prisma.scraper.findMany({ orderBy: { created_at: 'desc' } });
-  res.json(scrapers);
+  try {
+    const scrapers = await prisma.scraper.findMany({ orderBy: { created_at: 'desc' } });
+    res.json(scrapers);
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 router.get('/:id', async (req, res) => {
-  const scraper = await prisma.scraper.findUnique({
-    where: { id: req.params.id },
-    include: { runs: { orderBy: { started_at: 'desc' }, take: 1 }, schemas: { orderBy: { created_at: 'desc' }, take: 1 } }
-  });
-  if (!scraper) return res.status(404).json({ error: 'Scraper not found' });
-  res.json(scraper);
+  try {
+    const id = String(req.params.id);
+    const scraper = await prisma.scraper.findUnique({
+      where: { id },
+      include: { runs: { orderBy: { started_at: 'desc' }, take: 1 }, schemas: { orderBy: { created_at: 'desc' }, take: 1 } }
+    });
+    if (!scraper) return res.status(404).json({ error: 'Scraper not found' });
+    res.json(scraper);
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 router.post('/:id/run', isValidUrl, async (req, res) => {
-  const { id } = req.params;
+  const id = String(req.params.id);
   const { isDemoFailure, extraction_prompt } = req.body;
 
   try {
@@ -258,7 +291,7 @@ router.post('/:id/run', isValidUrl, async (req, res) => {
 });
 
 router.post('/:id/heal', async (req, res) => {
-  const { id } = req.params;
+  const id = String(req.params.id);
   const { runId } = req.body;
   if (!runId) return res.status(400).json({ error: 'runId required' });
   
@@ -276,30 +309,41 @@ router.post('/:id/heal', async (req, res) => {
 });
 
 router.get('/:id/results', async (req, res) => {
-  const latestRun = await prisma.scraperRun.findFirst({
-    where: { scraper_id: req.params.id },
-    orderBy: { started_at: 'desc' }
-  });
-  if (!latestRun) return res.json([]);
-  
-  const results = await prisma.scraperResult.findMany({
-    where: { run_id: latestRun.id }
-  });
-  res.json(results);
+  try {
+    const id = String(req.params.id);
+    const latestRun = await prisma.scraperRun.findFirst({
+      where: { scraper_id: id },
+      orderBy: { started_at: 'desc' }
+    });
+    if (!latestRun) return res.json([]);
+    
+    const results = await prisma.scraperResult.findMany({
+      where: { run_id: latestRun.id }
+    });
+    res.json(results);
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 router.get('/:id/runs', async (req, res) => {
-  const runs = await prisma.scraperRun.findMany({
-    where: { scraper_id: req.params.id },
-    orderBy: { started_at: 'desc' }
-  });
-  res.json(runs);
+  try {
+    const id = String(req.params.id);
+    const runs = await prisma.scraperRun.findMany({
+      where: { scraper_id: id },
+      orderBy: { started_at: 'desc' }
+    });
+    res.json(runs);
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 router.get('/:id/repairs', async (req, res) => {
   try {
+    const id = String(req.params.id);
     const attempts = await prisma.healingAttempt.findMany({
-      where: { run: { scraper_id: req.params.id } },
+      where: { run: { scraper_id: id } },
       orderBy: { created_at: 'desc' }
     });
     res.json(attempts);
