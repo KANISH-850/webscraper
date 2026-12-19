@@ -19,6 +19,9 @@ model Scraper {
   updated_at        DateTime          @updatedAt
   runs              ScraperRun[]
   schemas           ScraperSchema[]
+  snapshots         PageSnapshot[]
+  config_versions   ScraperConfigVersion[]
+  healing_memories  HealingMemory[]
 }
 
 model ScraperRun {
@@ -53,12 +56,60 @@ model ScraperSchema {
 }
 
 model HealingAttempt {
-  id              String      @id @default(uuid())
-  run_id          String
-  diagnosis       String      // JSON string of AI output
-  repair_strategy String
-  status          String      // PENDING, APPLIED, SUCCESS, FAILED
-  created_at      DateTime    @default(now())
-  updated_at      DateTime    @updatedAt
-  run             ScraperRun  @relation(fields: [run_id], references: [id], onDelete: Cascade)
+  id               String      @id @default(uuid())
+  run_id           String
+  diagnosis        String      // JSON string of AI output
+  repair_strategy  String
+  status           String      // PENDING, APPLIED, SUCCESS, FAILED
+  stage            String?     // STAGE_1_TRANSIENT, STAGE_2_MEMORY, STAGE_3_DOM, STAGE_4_AI
+  similarity_score Float?
+  duration_ms      Int?
+  ai_used          Boolean     @default(false)
+  candidates_json  String?
+  created_at       DateTime    @default(now())
+  updated_at       DateTime    @updatedAt
+  run              ScraperRun  @relation(fields: [run_id], references: [id], onDelete: Cascade)
+}
+
+model PageSnapshot {
+  id              String   @id @default(uuid())
+  scraper_id      String
+  run_id          String?
+  captured_at     DateTime @default(now())
+  fingerprint     String   // JSON structural fingerprint
+  html_sample     String   // Bounded sanitized HTML sample
+  active_version  Int      @default(1)
+  record_count    Int      @default(0)
+  data_quality    Int      @default(100)
+  is_baseline     Boolean  @default(false)
+  scraper         Scraper  @relation(fields: [scraper_id], references: [id], onDelete: Cascade)
+}
+
+model ScraperConfigVersion {
+  id                 String   @id @default(uuid())
+  scraper_id         String
+  version_number     Int
+  parent_version     Int?
+  extraction_config  String   // JSON ExtractionPlan
+  selectors          String   // JSON selector map
+  created_at         DateTime @default(now())
+  repair_method      String   @default("INITIAL")
+  validation_outcome String   @default("VALID")
+  is_active          Boolean  @default(false)
+  scraper            Scraper  @relation(fields: [scraper_id], references: [id], onDelete: Cascade)
+}
+
+model HealingMemory {
+  id                 String   @id @default(uuid())
+  scraper_id         String
+  change_signature   String
+  original_config    String
+  replacement_config String
+  recovery_method    String
+  validation_result  String
+  ai_used            Boolean  @default(false)
+  duration_ms        Int      @default(0)
+  outcome            String   // SUCCESS, FAILED
+  created_at         DateTime @default(now())
+  scraper            Scraper  @relation(fields: [scraper_id], references: [id], onDelete: Cascade)
 }

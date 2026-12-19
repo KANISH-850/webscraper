@@ -5,6 +5,7 @@ import { generateExtractionPlan, ExtractionPlan } from '../services/aiPlanner';
 import { executeExtractionPlan } from '../services/cheerioExtractor';
 import { validateScrapedData, sanitizeExpectedSchema } from '../services/validation';
 import { triggerHealingProcess } from '../services/healing';
+import { getVersionHistory, rollbackToVersion } from '../services/configVersioning';
 import axios from 'axios';
 
 const router = Router();
@@ -347,6 +348,44 @@ router.get('/:id/repairs', async (req, res) => {
       orderBy: { created_at: 'desc' }
     });
     res.json(attempts);
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.get('/:id/versions', async (req, res) => {
+  try {
+    const id = String(req.params.id);
+    const versions = await getVersionHistory(id);
+    res.json(versions);
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.post('/:id/rollback', async (req, res) => {
+  try {
+    const id = String(req.params.id);
+    const { versionNumber } = req.body;
+    if (typeof versionNumber !== 'number') {
+      return res.status(400).json({ error: 'versionNumber (number) is required' });
+    }
+    const activated = await rollbackToVersion(id, versionNumber);
+    res.json(activated);
+  } catch (err: any) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+router.get('/:id/snapshots', async (req, res) => {
+  try {
+    const id = String(req.params.id);
+    const snapshots = await prisma.pageSnapshot.findMany({
+      where: { scraper_id: id },
+      orderBy: { captured_at: 'desc' },
+      take: 10
+    });
+    res.json(snapshots);
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
