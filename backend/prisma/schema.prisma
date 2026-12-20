@@ -134,3 +134,85 @@ model ExtractionStrategyMemory {
 
   @@unique([scraper_id, method])
 }
+
+model AIUsageLog {
+  id                 String   @id @default(uuid())
+  scraper_id         String?
+  run_id             String?
+  healing_attempt_id String?
+  task_type          String
+  provider           String
+  model              String
+  prompt_version     Int      @default(1)
+  input_tokens       Int?
+  output_tokens      Int?
+  total_tokens       Int?
+  tokens_estimated   Boolean  @default(false)
+  duration_ms        Int      @default(0)
+  retry_count        Int      @default(0)
+  cache_status       String   @default("MISS") // HIT, MISS
+  outcome            String   // SUCCESS, FAILED, BUDGET_EXCEEDED
+  estimated_cost_usd Float?
+  created_at         DateTime @default(now())
+}
+
+model AIPromptVersion {
+  id               String   @id @default(uuid())
+  task_type        String
+  version          Int
+  system_prompt    String
+  user_template    String
+  response_schema  String
+  max_context_chars Int     @default(12000)
+  created_at       DateTime @default(now())
+
+  @@unique([task_type, version])
+}
+
+model AIResponseCache {
+  id             String   @id @default(uuid())
+  cache_key      String   @unique
+  task_type      String
+  provider       String
+  model          String
+  prompt_version Int
+  response_json  String
+  hit_count      Int      @default(0)
+  expires_at     DateTime
+  created_at     DateTime @default(now())
+}
+
+model ModelPricing {
+  id                  String   @id @default(uuid())
+  provider            String
+  model               String
+  input_per_1m_usd    Float
+  output_per_1m_usd   Float
+  currency            String   @default("USD")
+  effective_date      DateTime @default(now())
+
+  @@unique([provider, model])
+}
+
+model AIBudget {
+  id                      String   @id @default(uuid())
+  scope                   String   @unique // GLOBAL or scraper:<id>
+  max_requests_per_run    Int      @default(3)
+  max_requests_per_heal   Int      @default(2)
+  max_tokens_per_request  Int      @default(4096)
+  daily_budget_usd        Float    @default(5.0)
+  monthly_budget_usd      Float    @default(50.0)
+  daily_spent_usd         Float    @default(0)
+  monthly_spent_usd       Float    @default(0)
+  updated_at              DateTime @updatedAt
+}
+
+model ProviderHealth {
+  id                  String    @id @default(uuid())
+  provider            String    @unique // gemini, groq
+  is_healthy          Boolean   @default(true)
+  consecutive_failures Int      @default(0)
+  circuit_open_until  DateTime?
+  last_error          String?
+  updated_at          DateTime  @updatedAt
+}

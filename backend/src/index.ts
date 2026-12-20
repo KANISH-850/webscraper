@@ -4,6 +4,7 @@ import dotenv from 'dotenv';
 import { PrismaClient } from '@prisma/client';
 import scraperRoutes from './routes/scrapers';
 import systemRouter from './routes/system';
+import aiRouter from './routes/ai';
 
 dotenv.config();
 
@@ -31,6 +32,7 @@ if (!process.env.AI_API_KEY) {
 // Routes
 app.use('/api/system', systemRouter);
 app.use('/api/scrapers', scraperRoutes);
+app.use('/api/ai', aiRouter);
 
 app.get('/health', (req, res) => {
   res.json({ status: 'ok' });
