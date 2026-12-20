@@ -216,3 +216,45 @@ model ProviderHealth {
   last_error          String?
   updated_at          DateTime  @updatedAt
 }
+
+model DataQualityPolicy {
+  id                  String   @id @default(uuid())
+  scraper_id          String   @unique
+  rules_json          String   // JSON array of QualityRule
+  weights_json        String   // JSON dimension weights
+  min_accept_score    Int      @default(70)
+  created_at          DateTime @default(now())
+  updated_at          DateTime @updatedAt
+}
+
+model DataQualityReport {
+  id                  String   @id @default(uuid())
+  scraper_id          String
+  run_id              String
+  overall_score       Int?
+  decision            String   // ACCEPTED, ACCEPTED_WITH_WARNINGS, REJECTED
+  dimension_scores    String   // JSON map of dimension scores
+  issues_json         String   // JSON array of DataQualityIssue
+  created_at          DateTime @default(now())
+}
+
+model DatasetProfile {
+  id                  String   @id @default(uuid())
+  scraper_id          String
+  run_id              String
+  total_records       Int
+  profile_json        String   // JSON field-level stats
+  created_at          DateTime @default(now())
+}
+
+model QuarantinedDataset {
+  id                  String   @id @default(uuid())
+  scraper_id          String
+  run_id              String
+  rejection_reason    String
+  failed_rules_json   String
+  raw_data_json       String
+  review_status       String   @default("PENDING") // PENDING, APPROVED, REJECTED
+  created_at          DateTime @default(now())
+  updated_at          DateTime @updatedAt
+}
