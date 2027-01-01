@@ -1,4 +1,5 @@
-import { PrismaClient } from '@prisma/client';
+import { prisma } from '../lib/prisma';
+import { checkBudget, logAIUsage } from './ai/costAndBudget';
 import { load } from 'cheerio';
 import { classifyFailure } from './failureClassifier';
 import { generateDomFingerprint, computeStructuralSimilarity } from './domFingerprint';
@@ -10,7 +11,6 @@ import { ExtractionPlan } from './aiPlanner';
 import { analyzeSchemaDrift } from './aiDiagnosis';
 import { fetchWithBrightData, prepareHtmlForAI } from './brightData';
 
-const prisma = new PrismaClient();
 const activeHealingScrapers = new Set<string>();
 
 export interface OrchestrationResult {
@@ -70,9 +70,22 @@ export async function orchestrateHealing(params: {
   runId: string;
   htmlOverride?: string;
   aiAnalyzer?: typeof analyzeSchemaDrift;
+  signal?: AbortSignal;
 }): Promise<OrchestrationResult> {
-  const { scraper, runId } = params;
+  const { scraper, runId, signal } = params;
   const startTime = Date.now();
+
+  if (signal?.aborted) {
+    return {
+      healed: false,
+      stage: 'CANCELLED',
+      repairMethod: 'NONE',
+      similarityScore: null,
+      aiUsed: false,
+      durationMs: 0,
+      diagnosis: 'Healing cancelled before start.',
+    };
+  }
 
   if (activeHealingScrapers.has(scraper.id)) {
     throw new Error('CONCURRENT_HEALING_PREVENTED: Healing is already in progress for this scraper.');
@@ -205,7 +218,56 @@ export async function orchestrateHealing(params: {
       }
     }
 
-    // STAGE 4: AI-Assisted Recovery
+    // STAGE 4: AI-Assisted Recovery (with strict AI budget enforcement)
+    if (signal?.aborted) {
+      throw new Error('CANCELLED: Healing cancelled before Stage 4 AI recovery.');
+    }
+
+    const globalBudget = await checkBudget('GLOBAL');
+    const scraperBudget = await checkBudget(`scraper:${scraper.id}`);
+    if (!globalBudget.allowed || !scraperBudget.allowed) {
+      const reason = !globalBudget.allowed ? globalBudget.reason : scraperBudget.reason;
+      await logAIUsage({
+        scraperId: scraper.id,
+        runId,
+        healingAttemptId: attempt.id,
+        taskType: 'REPAIR_GENERATION',
+        provider: 'groq',
+        model: process.env.AI_MODEL || 'openai/gpt-oss-20b',
+        promptVersion: 1,
+        tokensEstimated: false,
+        durationMs: 0,
+        retryCount: 0,
+        cacheStatus: 'MISS',
+        outcome: 'BUDGET_EXCEEDED',
+        estimatedCostUsd: 0,
+      }).catch(() => {});
+
+      await prisma.healingAttempt.update({
+        where: { id: attempt.id },
+        data: {
+          status: 'FAILED',
+          stage: 'AI_BUDGET_EXHAUSTED',
+          repair_strategy: 'NONE (AI budget exhausted)',
+          diagnosis: `AI_BUDGET_EXHAUSTED: ${reason}`,
+          duration_ms: Date.now() - startTime,
+        },
+      });
+      await prisma.scraper.update({
+        where: { id: scraper.id },
+        data: { status: 'FAILED' },
+      });
+      return {
+        healed: false,
+        stage: 'AI_BUDGET_EXHAUSTED',
+        repairMethod: 'NONE',
+        similarityScore,
+        aiUsed: false,
+        durationMs: Date.now() - startTime,
+        diagnosis: `AI_BUDGET_EXHAUSTED: ${reason}`,
+      };
+    }
+
     const analyzer = params.aiAnalyzer || analyzeSchemaDrift;
     const normalizedHtml = prepareHtmlForAI(rawHtml);
     const aiResult = await analyzer(normalizedHtml, oldPlan, run.validation_errors || '', scraper.extraction_prompt || '');
@@ -300,6 +362,14 @@ async function finalizeSuccess(
   await prisma.scraper.update({
     where: { id: scraperId },
     data: { status: 'HEALED', health_score: dataQuality },
+  });
+
+  // Keep ScraperSchema in sync with accepted repaired plan for backward compatibility
+  await prisma.scraperSchema.create({
+    data: {
+      scraper_id: scraperId,
+      expected_schema: JSON.stringify(plan),
+    },
   });
 
   await savePageSnapshot({
