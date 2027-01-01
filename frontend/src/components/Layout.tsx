@@ -1,6 +1,6 @@
 import React from 'react';
 import { Link, useLocation } from 'react-router-dom';
-import { Activity, LayoutDashboard, Settings, ActivitySquare, ShieldAlert } from 'lucide-react';
+import { Activity, LayoutDashboard, Settings, ActivitySquare, ShieldAlert, Clock } from 'lucide-react';
 
 export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const location = useLocation();
@@ -8,6 +8,7 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
   const navItems = [
     { name: 'Dashboard', path: '/', icon: <LayoutDashboard size={20} /> },
     { name: 'Scrapers', path: '/scrapers', icon: <ActivitySquare size={20} /> },
+    { name: 'Automation', path: '/automation', icon: <Clock size={20} /> },
     { name: 'Healing Center', path: '/healing', icon: <ShieldAlert size={20} /> },
     { name: 'Settings', path: '/settings', icon: <Settings size={20} /> },
   ];
