@@ -12,6 +12,7 @@ import { AIProviderAdapter } from '../services/ai/types';
 const prisma = new PrismaClient();
 
 test('AIModelRouter: falls back from failing Groq to healthy Gemini', async () => {
+  await prisma.providerHealth.deleteMany({ where: { provider: { in: ['groq', 'gemini'] } } });
   const failingGroq: AIProviderAdapter = {
     provider: 'groq',
     isAvailable: () => true,
