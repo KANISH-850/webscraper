@@ -15,10 +15,18 @@ model Scraper {
   collector_id      String
   status            String            @default("HEALTHY") // HEALTHY, WARNING, FAILED, HEALING, HEALED
   health_score      Int               @default(100)
+  extraction_mode   String            @default("AUTO") // AUTO, DIRECT_HTTP, STRUCTURED_DATA, BROWSER, BRIGHT_DATA
+  pagination_config String?           // JSON pagination settings
   created_at        DateTime          @default(now())
   updated_at        DateTime          @updatedAt
   runs              ScraperRun[]
   schemas           ScraperSchema[]
+  snapshots         PageSnapshot[]
+  config_versions   ScraperConfigVersion[]
+  healing_memories  HealingMemory[]
+  strategy_memories ExtractionStrategyMemory[]
+  schedules         ScraperSchedule[]
+  job_executions    JobExecution[]
 }
 
 model ScraperRun {
@@ -32,6 +40,9 @@ model ScraperRun {
   started_at       DateTime          @default(now())
   completed_at     DateTime?
   is_demo          Boolean           @default(false)
+  extraction_method String?
+  execution_mode   String            @default("LIVE") // LIVE, DEMO, TEST
+  attempt_history  String?           // JSON array of routing/adapter attempts
   scraper          Scraper           @relation(fields: [scraper_id], references: [id])
   results          ScraperResult[]
   healing_attempts HealingAttempt[]
@@ -53,12 +64,333 @@ model ScraperSchema {
 }
 
 model HealingAttempt {
-  id              String      @id @default(uuid())
-  run_id          String
-  diagnosis       String      // JSON string of AI output
-  repair_strategy String
-  status          String      // PENDING, APPLIED, SUCCESS, FAILED
-  created_at      DateTime    @default(now())
-  updated_at      DateTime    @updatedAt
-  run             ScraperRun  @relation(fields: [run_id], references: [id], onDelete: Cascade)
+  id               String      @id @default(uuid())
+  run_id           String
+  diagnosis        String      // JSON string of AI output
+  repair_strategy  String
+  status           String      // PENDING, APPLIED, SUCCESS, FAILED
+  stage            String?     // STAGE_1_TRANSIENT, STAGE_2_MEMORY, STAGE_3_DOM, STAGE_4_AI
+  similarity_score Float?
+  duration_ms      Int?
+  ai_used          Boolean     @default(false)
+  candidates_json  String?
+  created_at       DateTime    @default(now())
+  updated_at       DateTime    @updatedAt
+  run              ScraperRun  @relation(fields: [run_id], references: [id], onDelete: Cascade)
+}
+
+model PageSnapshot {
+  id              String   @id @default(uuid())
+  scraper_id      String
+  run_id          String?
+  captured_at     DateTime @default(now())
+  fingerprint     String   // JSON structural fingerprint
+  html_sample     String   // Bounded sanitized HTML sample
+  active_version  Int      @default(1)
+  record_count    Int      @default(0)
+  data_quality    Int      @default(100)
+  is_baseline     Boolean  @default(false)
+  scraper         Scraper  @relation(fields: [scraper_id], references: [id], onDelete: Cascade)
+}
+
+model ScraperConfigVersion {
+  id                 String   @id @default(uuid())
+  scraper_id         String
+  version_number     Int
+  parent_version     Int?
+  extraction_config  String   // JSON ExtractionPlan
+  selectors          String   // JSON selector map
+  created_at         DateTime @default(now())
+  repair_method      String   @default("INITIAL")
+  validation_outcome String   @default("VALID")
+  is_active          Boolean  @default(false)
+  scraper            Scraper  @relation(fields: [scraper_id], references: [id], onDelete: Cascade)
+}
+
+model HealingMemory {
+  id                 String   @id @default(uuid())
+  scraper_id         String
+  change_signature   String
+  original_config    String
+  replacement_config String
+  recovery_method    String
+  validation_result  String
+  ai_used            Boolean  @default(false)
+  duration_ms        Int      @default(0)
+  outcome            String   // SUCCESS, FAILED
+  created_at         DateTime @default(now())
+  scraper            Scraper  @relation(fields: [scraper_id], references: [id], onDelete: Cascade)
+}
+
+model ExtractionStrategyMemory {
+  id              String   @id @default(uuid())
+  scraper_id      String
+  method          String   // DIRECT_HTTP, STRUCTURED_DATA, BROWSER, BRIGHT_DATA
+  success_count   Int      @default(0)
+  failure_count   Int      @default(0)
+  avg_duration_ms Int      @default(0)
+  last_quality    Int      @default(100)
+  last_error_code String?
+  last_used_at    DateTime @default(now())
+  scraper         Scraper  @relation(fields: [scraper_id], references: [id], onDelete: Cascade)
+
+  @@unique([scraper_id, method])
+}
+
+model AIUsageLog {
+  id                 String   @id @default(uuid())
+  scraper_id         String?
+  run_id             String?
+  healing_attempt_id String?
+  task_type          String
+  provider           String
+  model              String
+  prompt_version     Int      @default(1)
+  input_tokens       Int?
+  output_tokens      Int?
+  total_tokens       Int?
+  tokens_estimated   Boolean  @default(false)
+  duration_ms        Int      @default(0)
+  retry_count        Int      @default(0)
+  cache_status       String   @default("MISS") // HIT, MISS
+  outcome            String   // SUCCESS, FAILED, BUDGET_EXCEEDED
+  estimated_cost_usd Float?
+  created_at         DateTime @default(now())
+}
+
+model AIPromptVersion {
+  id               String   @id @default(uuid())
+  task_type        String
+  version          Int
+  system_prompt    String
+  user_template    String
+  response_schema  String
+  max_context_chars Int     @default(12000)
+  created_at       DateTime @default(now())
+
+  @@unique([task_type, version])
+}
+
+model AIResponseCache {
+  id             String   @id @default(uuid())
+  cache_key      String   @unique
+  task_type      String
+  provider       String
+  model          String
+  prompt_version Int
+  response_json  String
+  hit_count      Int      @default(0)
+  expires_at     DateTime
+  created_at     DateTime @default(now())
+}
+
+model ModelPricing {
+  id                  String   @id @default(uuid())
+  provider            String
+  model               String
+  input_per_1m_usd    Float
+  output_per_1m_usd   Float
+  currency            String   @default("USD")
+  effective_date      DateTime @default(now())
+
+  @@unique([provider, model])
+}
+
+model AIBudget {
+  id                      String   @id @default(uuid())
+  scope                   String   @unique // GLOBAL or scraper:<id>
+  max_requests_per_run    Int      @default(3)
+  max_requests_per_heal   Int      @default(2)
+  max_tokens_per_request  Int      @default(4096)
+  daily_budget_usd        Float    @default(5.0)
+  monthly_budget_usd      Float    @default(50.0)
+  daily_spent_usd         Float    @default(0)
+  monthly_spent_usd       Float    @default(0)
+  updated_at              DateTime @updatedAt
+}
+
+model ProviderHealth {
+  id                  String    @id @default(uuid())
+  provider            String    @unique // gemini, groq
+  is_healthy          Boolean   @default(true)
+  consecutive_failures Int      @default(0)
+  circuit_open_until  DateTime?
+  last_error          String?
+  updated_at          DateTime  @updatedAt
+}
+
+model DataQualityPolicy {
+  id                  String   @id @default(uuid())
+  scraper_id          String   @unique
+  rules_json          String   // JSON array of QualityRule
+  weights_json        String   // JSON dimension weights
+  min_accept_score    Int      @default(70)
+  created_at          DateTime @default(now())
+  updated_at          DateTime @updatedAt
+}
+
+model DataQualityReport {
+  id                  String   @id @default(uuid())
+  scraper_id          String
+  run_id              String
+  overall_score       Int?
+  decision            String   // ACCEPTED, ACCEPTED_WITH_WARNINGS, REJECTED
+  dimension_scores    String   // JSON map of dimension scores
+  issues_json         String   // JSON array of DataQualityIssue
+  created_at          DateTime @default(now())
+}
+
+model DatasetProfile {
+  id                  String   @id @default(uuid())
+  scraper_id          String
+  run_id              String
+  total_records       Int
+  profile_json        String   // JSON field-level stats
+  created_at          DateTime @default(now())
+}
+
+model QuarantinedDataset {
+  id                  String   @id @default(uuid())
+  scraper_id          String
+  run_id              String
+  rejection_reason    String
+  failed_rules_json   String
+  raw_data_json       String
+  review_status       String   @default("PENDING") // PENDING, APPROVED, REJECTED
+  created_at          DateTime @default(now())
+  updated_at          DateTime @updatedAt
+}
+
+// =========================================================================
+// Milestone 6: Automation, Scheduling, Job Orchestration & Notifications
+// =========================================================================
+
+model ScraperSchedule {
+  id                 String    @id @default(uuid())
+  scraper_id         String
+  name               String
+  frequency_type     String    // INTERVAL_MINUTES, HOURLY, DAILY, WEEKLY, CRON
+  cron_expression    String
+  interval_minutes   Int?
+  timezone           String    @default("UTC")
+  enabled            Boolean   @default(true)
+  overlap_policy     String    @default("SKIP") // SKIP, QUEUE
+  misfire_policy     String    @default("RUN_ONCE") // RUN_ONCE, SKIP
+  bull_repeat_key    String?
+  next_run_at        DateTime?
+  last_run_at        DateTime?
+  last_status        String?
+  created_at         DateTime  @default(now())
+  updated_at         DateTime  @updatedAt
+  scraper            Scraper   @relation(fields: [scraper_id], references: [id], onDelete: Cascade)
+  jobs               JobExecution[]
+}
+
+model JobExecution {
+  id                   String       @id @default(uuid())
+  bull_job_id          String?
+  idempotency_key      String?      @unique
+  scraper_id           String
+  run_id               String?
+  schedule_id          String?
+  job_type             String       // SCRAPER_EXECUTION, SELF_HEALING, DATA_REVALIDATION, SCHEDULED_EXECUTION, EXPORT
+  status               String       @default("QUEUED") // QUEUED, RUNNING, RETRYING, COMPLETED, FAILED, CANCELLED
+  priority             Int          @default(5) // 1 (highest) - 10 (lowest)
+  current_stage        String?
+  progress             Int          @default(0)
+  attempt_count        Int          @default(0)
+  max_attempts         Int          @default(3)
+  failure_code         String?
+  failure_message      String?
+  outcome_summary      String?      // JSON summary
+  worker_id            String?
+  queue_wait_ms        Int?
+  duration_ms          Int?
+  timeout_ms           Int          @default(120000)
+  cancellation_requested Boolean    @default(false)
+  created_at           DateTime     @default(now())
+  started_at           DateTime?
+  completed_at         DateTime?
+  scraper              Scraper      @relation(fields: [scraper_id], references: [id], onDelete: Cascade)
+  schedule             ScraperSchedule? @relation(fields: [schedule_id], references: [id], onDelete: SetNull)
+  attempts             JobAttempt[]
+  events               JobEvent[]
+
+  @@index([scraper_id, status])
+  @@index([status, created_at])
+}
+
+model JobAttempt {
+  id             String       @id @default(uuid())
+  job_id         String
+  attempt_number Int
+  status         String       // RUNNING, SUCCEEDED, FAILED, CANCELLED
+  worker_id      String?
+  error_code     String?
+  error_message  String?
+  duration_ms    Int?
+  started_at     DateTime     @default(now())
+  completed_at   DateTime?
+  job            JobExecution @relation(fields: [job_id], references: [id], onDelete: Cascade)
+
+  @@unique([job_id, attempt_number])
+}
+
+model JobEvent {
+  id         String       @id @default(uuid())
+  job_id     String
+  event_type String
+  stage      String?
+  message    String
+  progress   Int?
+  metadata   String?      // JSON metadata (sanitized, no secrets)
+  created_at DateTime     @default(now())
+  job        JobExecution @relation(fields: [job_id], references: [id], onDelete: Cascade)
+
+  @@index([job_id, created_at])
+}
+
+model Notification {
+  id            String    @id @default(uuid())
+  event_type    String    // SCHEDULED_SUCCESS, SCRAPER_FAILURE, HEAL_SUCCESS, HEAL_FAILED, QUALITY_DEGRADATION, DATASET_QUARANTINED, AI_BUDGET_EXHAUSTED, REPEATED_PROVIDER_FAILURE
+  severity      String    @default("INFO") // INFO, WARNING, ERROR, CRITICAL
+  title         String
+  message       String
+  scraper_id    String?
+  job_id        String?
+  run_id        String?
+  dedup_key     String?
+  is_read       Boolean   @default(false)
+  metadata_json String?
+  created_at    DateTime  @default(now())
+
+  @@index([is_read, created_at])
+  @@index([dedup_key, created_at])
+}
+
+model WebhookSubscription {
+  id           String            @id @default(uuid())
+  name         String
+  target_url   String
+  secret       String            // HMAC-SHA256 signing secret
+  events_json  String            // JSON array of subscribed event types
+  enabled      Boolean           @default(true)
+  created_at   DateTime          @default(now())
+  updated_at   DateTime          @updatedAt
+  deliveries   WebhookDelivery[]
+}
+
+model WebhookDelivery {
+  id              String              @id @default(uuid())
+  subscription_id String
+  notification_id String?
+  event_type      String
+  status          String              // PENDING, DELIVERED, FAILED
+  http_status     Int?
+  attempt_count   Int                 @default(0)
+  response_body   String?
+  error_message   String?
+  created_at      DateTime            @default(now())
+  delivered_at    DateTime?
+  subscription    WebhookSubscription @relation(fields: [subscription_id], references: [id], onDelete: Cascade)
 }

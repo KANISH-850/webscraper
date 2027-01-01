@@ -1,14 +1,16 @@
 import { Router, Request, Response, NextFunction } from 'express';
-import { PrismaClient } from '@prisma/client';
-import { fetchWithBrightData, prepareHtmlForAI, CURRENT_COLLECTOR_SCHEMA } from '../services/brightData';
-import { generateExtractionPlan, ExtractionPlan } from '../services/aiPlanner';
-import { executeExtractionPlan } from '../services/cheerioExtractor';
-import { validateScrapedData, sanitizeExpectedSchema } from '../services/validation';
+import { prisma } from '../lib/prisma';
+import { CURRENT_COLLECTOR_SCHEMA } from '../services/brightData';
 import { triggerHealingProcess } from '../services/healing';
+import { orchestrateHealing } from '../services/healingOrchestrator';
+import { getVersionHistory, rollbackToVersion } from '../services/configVersioning';
+import { ExtractionRouter } from '../services/extractionRouter';
+import { analyzeWebsiteCapabilities } from '../services/capabilityAnalyzer';
+import { executeScraperLifecycle } from '../services/executionLifecycle';
+import { enqueueJob } from '../services/orchestration/queueManager';
 import axios from 'axios';
 
 const router = Router();
-const prisma = new PrismaClient();
 
 // SSRF Protection
 const isPrivateOrLocalHost = (hostname: string): boolean => {
@@ -113,180 +115,69 @@ router.get('/:id', async (req, res) => {
 
 router.post('/:id/run', isValidUrl, async (req, res) => {
   const id = String(req.params.id);
-  const { isDemoFailure, extraction_prompt } = req.body;
+  const { isDemoFailure, extraction_prompt, autoHeal } = req.body;
 
   try {
-    const scraper = await prisma.scraper.findUnique({ 
-      where: { id }, 
-      include: { schemas: { orderBy: { created_at: 'desc' }, take: 1 } } 
-    });
-    
+    const scraper = await prisma.scraper.findUnique({ where: { id } });
     if (!scraper) return res.status(404).json({ error: 'Not found' });
 
-    const run = await prisma.scraperRun.create({
-      data: { scraper_id: scraper.id, status: 'RUNNING' }
+    const outcome = await executeScraperLifecycle({
+      scraperId: id,
+      isDemoFailure: Boolean(isDemoFailure),
+      extractionPromptOverride: extraction_prompt,
+      executionMode: isDemoFailure ? 'DEMO' : 'LIVE',
+      autoHeal: autoHeal === true, // Preserve synchronous default: user clicks Heal separately unless opted in
     });
 
-    try {
-      // 1. Fetch live data from Bright Data (or direct fallback)
-      const fetchResult = await fetchWithBrightData(scraper.url, scraper.collector_id);
-      
-      let results: any[] = [];
-      let activeSchema: any = CURRENT_COLLECTOR_SCHEMA;
-
-      // MODE A: Structured Data returned from Bright Data Collector
-      if (fetchResult.records && fetchResult.records.length > 0) {
-        results = fetchResult.records;
-        activeSchema = fetchResult.schema || CURRENT_COLLECTOR_SCHEMA;
-
-        // If simulated demo failure, drop a key to demonstrate validation detection
-        if (isDemoFailure) {
-          console.log("[Demo] Simulating failure by removing a required field from records...");
-          results = results.map(item => {
-            const { title, ...rest } = item;
-            return rest;
-          });
-        }
-
-        // Validate structured records
-        const validation = validateScrapedData(results, activeSchema);
-
-        // Update local schema if synchronized or first run
-        if (fetchResult.schemaSynced || scraper.schemas.length === 0) {
-          await prisma.scraperSchema.create({
-            data: {
-              scraper_id: scraper.id,
-              expected_schema: JSON.stringify(activeSchema)
-            }
-          });
-        }
-
-        const updatedRun = await prisma.scraperRun.update({
-          where: { id: run.id },
-          data: {
-            status: validation.isValid ? 'SUCCESS' : 'FAILED',
-            record_count: results.length,
-            validation_errors: validation.errors.join(' | ') || null,
-            completed_at: new Date(),
-            duration_ms: Math.floor(Date.now() - run.started_at.getTime())
-          }
-        });
-
-        await prisma.scraper.update({
-          where: { id: scraper.id },
-          data: {
-            status: validation.isValid ? 'HEALTHY' : 'FAILED',
-            health_score: validation.dataQuality
-          }
-        });
-
-        if (results.length > 0) {
-          await prisma.scraperResult.create({
-            data: {
-              run_id: run.id,
-              data: JSON.stringify(results)
-            }
-          });
-        }
-
-        if (!validation.isValid) {
-          return res.status(400).json({ error: 'Validation failed', run: updatedRun });
-        }
-
-        return res.json({ run: updatedRun, data: results, schema: activeSchema });
-      }
-
-      // MODE B: Raw HTML received - execute Cheerio + AI Extraction Plan
-      const rawHtml = fetchResult.html || '';
-      const normalized = prepareHtmlForAI(rawHtml);
-      
-      let plan: ExtractionPlan;
-      if (scraper.schemas.length > 0 && !isDemoFailure) {
-        try {
-          const parsed = JSON.parse(scraper.schemas[0].expected_schema);
-          if (parsed.fields && Array.isArray(parsed.fields)) {
-            plan = parsed as ExtractionPlan;
-          } else {
-            plan = await generateExtractionPlan(normalized, extraction_prompt || scraper.extraction_prompt || "Extract the primary structured content.");
-          }
-        } catch {
-          plan = await generateExtractionPlan(normalized, extraction_prompt || scraper.extraction_prompt || "Extract the primary structured content.");
-        }
-      } else {
-        plan = await generateExtractionPlan(normalized, extraction_prompt || scraper.extraction_prompt || "Extract the primary structured content.");
-        
-        if (isDemoFailure) {
-           console.log("[Demo] Simulating failure by corrupting the CSS selector plan...");
-           if (plan.fields.length > 1) {
-              plan.fields.pop();
-           }
-        }
-      }
-
-      results = executeExtractionPlan(rawHtml, plan, scraper.url, fetchResult.method);
-
-      let validationSchema: Record<string, string> = {};
-      if (plan.fields && Array.isArray(plan.fields)) {
-        plan.fields.forEach(f => { validationSchema[f.name] = f.type; });
-      } else {
-        validationSchema = sanitizeExpectedSchema(scraper.schemas[0]?.expected_schema);
-      }
-
-      const validation = validateScrapedData(results, validationSchema);
-      
-      if (scraper.schemas.length === 0 && !isDemoFailure && validation.isValid) {
-        await prisma.scraperSchema.create({
-          data: {
-            scraper_id: scraper.id,
-            expected_schema: JSON.stringify(plan)
-          }
-        });
-      }
-
-      const updatedHtmlRun = await prisma.scraperRun.update({
-        where: { id: run.id },
-        data: {
-          status: validation.isValid ? 'SUCCESS' : 'FAILED',
-          record_count: results.length,
-          validation_errors: validation.errors.join(' | ') || null,
-          completed_at: new Date(),
-          duration_ms: Math.floor(Date.now() - run.started_at.getTime())
-        }
+    if (!outcome.accepted) {
+      return res.status(400).json({
+        error: 'Validation failed',
+        run: outcome.run,
+        qualityReport: outcome.qualityReport,
+        quarantinedId: outcome.quarantinedId,
+        diagnosis: outcome.diagnosis,
       });
-
-      await prisma.scraper.update({
-        where: { id: scraper.id },
-        data: {
-          status: validation.isValid ? 'HEALTHY' : 'FAILED',
-          health_score: validation.dataQuality
-        }
-      });
-
-      if (results.length > 0) {
-        await prisma.scraperResult.create({
-          data: {
-            run_id: run.id,
-            data: JSON.stringify(results)
-          }
-        });
-      }
-
-      if (!validation.isValid) {
-        return res.status(400).json({ error: 'Validation failed', run: updatedHtmlRun });
-      }
-
-      return res.json({ run: updatedHtmlRun, data: results, plan });
-
-    } catch (e: any) {
-      await prisma.scraperRun.update({
-        where: { id: run.id },
-        data: { status: 'FAILED', validation_errors: e.message }
-      });
-      await prisma.scraper.update({ where: { id: scraper.id }, data: { status: 'FAILED' } });
-      res.status(500).json({ error: e.message, run: { ...run, status: 'FAILED', validation_errors: e.message } });
     }
+
+    return res.json({
+      run: outcome.run,
+      data: outcome.data,
+      plan: outcome.plan,
+      schema: outcome.schema,
+      qualityReport: outcome.qualityReport,
+      extractionMethod: outcome.extractionMethod,
+    });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
+  }
+});
+
+// Asynchronous execution endpoint (non-blocking; returns job execution ID immediately)
+router.post('/:id/run-async', isValidUrl, async (req, res) => {
+  const id = String(req.params.id);
+  const { priority = 5, idempotencyKey, isDemoFailure, extraction_prompt, autoHeal = true } = req.body || {};
+
+  try {
+    const result = await enqueueJob({
+      scraperId: id,
+      jobType: 'SCRAPER_EXECUTION',
+      priority: Number(priority),
+      idempotencyKey,
+      isDemoFailure: Boolean(isDemoFailure),
+      extractionPromptOverride: extraction_prompt,
+      autoHeal: autoHeal !== false,
+    });
+
+    res.status(result.duplicate ? 200 : 202).json({
+      jobId: result.job.id,
+      status: result.job.status,
+      duplicate: result.duplicate,
+      job: result.job,
+      streamUrl: `/api/jobs/${result.job.id}/stream`,
+    });
+  } catch (err: any) {
+    const status = err?.status || (err?.message?.includes('NOT_FOUND') ? 404 : 500);
+    res.status(status).json({ error: err.message, code: err.code || undefined });
   }
 });
 
@@ -299,8 +190,11 @@ router.post('/:id/heal', async (req, res) => {
     const scraper = await prisma.scraper.findUnique({ where: { id } });
     if (!scraper) return res.status(404).json({ error: 'Not found' });
     
-    // Kick off background heal (handles both Schema and HTML paths)
-    triggerHealingProcess(scraper, runId).catch(console.error);
+    // Kick off background heal using the multi-stage HealingOrchestrator (with budget enforcement)
+    orchestrateHealing({ scraper, runId }).catch(err => {
+      console.error('[Heal] Orchestrator error, falling back:', err.message);
+      return triggerHealingProcess(scraper, runId).catch(console.error);
+    });
     
     res.json({ message: 'Healing process started' });
   } catch (error: any) {
@@ -347,6 +241,93 @@ router.get('/:id/repairs', async (req, res) => {
       orderBy: { created_at: 'desc' }
     });
     res.json(attempts);
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.get('/:id/versions', async (req, res) => {
+  try {
+    const id = String(req.params.id);
+    const versions = await getVersionHistory(id);
+    res.json(versions);
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.post('/:id/rollback', async (req, res) => {
+  try {
+    const id = String(req.params.id);
+    const { versionNumber } = req.body;
+    if (typeof versionNumber !== 'number') {
+      return res.status(400).json({ error: 'versionNumber (number) is required' });
+    }
+    const activated = await rollbackToVersion(id, versionNumber);
+    res.json(activated);
+  } catch (err: any) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+router.get('/providers/availability', (req, res) => {
+  const routerInstance = new ExtractionRouter();
+  res.json(routerInstance.getAdapterAvailability());
+});
+
+router.patch('/:id/config', async (req, res) => {
+  try {
+    const id = String(req.params.id);
+    const { extraction_mode, pagination_config } = req.body;
+    const validModes = ['AUTO', 'DIRECT_HTTP', 'STRUCTURED_DATA', 'BROWSER', 'BRIGHT_DATA'];
+    if (extraction_mode && !validModes.includes(extraction_mode)) {
+      return res.status(400).json({ error: 'Invalid extraction_mode' });
+    }
+    const updated = await prisma.scraper.update({
+      where: { id },
+      data: {
+        ...(extraction_mode ? { extraction_mode } : {}),
+        ...(pagination_config !== undefined ? { pagination_config: typeof pagination_config === 'string' ? pagination_config : JSON.stringify(pagination_config) } : {}),
+      },
+    });
+    res.json(updated);
+  } catch (err: any) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+router.get('/:id/strategies', async (req, res) => {
+  try {
+    const id = String(req.params.id);
+    const strategies = await prisma.extractionStrategyMemory.findMany({
+      where: { scraper_id: id },
+      orderBy: { last_used_at: 'desc' },
+    });
+    res.json(strategies);
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.post('/:id/capabilities', async (req, res) => {
+  try {
+    const { html, containerSelector } = req.body;
+    const profile = analyzeWebsiteCapabilities(html || '', containerSelector);
+    res.json(profile);
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.get('/:id/snapshots', async (req, res) => {
+  try {
+    const id = String(req.params.id);
+    const snapshots = await prisma.pageSnapshot.findMany({
+      where: { scraper_id: id },
+      orderBy: { captured_at: 'desc' },
+      take: 10
+    });
+    res.json(snapshots);
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
